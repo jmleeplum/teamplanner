@@ -173,6 +173,9 @@ textarea{width:100%;resize:vertical}
 .cl-i input[type=text]:hover{border-color:#d1d1d1}
 .cl-i.done input[type=text]{text-decoration:line-through;color:#8a8886}
 .cl-add{width:100%;margin-top:4px}
+.cl-addrow{display:flex;gap:6px;align-items:center}
+.cl-addrow .cl-add{flex:1;min-width:0}
+.cl-addrow .btn{margin-top:4px}
 .ln-i{display:flex;align-items:center;gap:6px;padding:3px 0}
 .ln-i a{flex:1;color:#0f6cbd;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .linkadd{display:grid;grid-template-columns:1fr 120px auto;gap:6px;margin-top:6px}
@@ -222,6 +225,11 @@ textarea{width:100%;resize:vertical}
 .status .btn{margin-top:6px;padding:3px 10px;font-size:12px}
 .mnav{display:none;font-size:20px;padding:2px 8px}
 #nav .nav-item.over{background:#cfe4fa;box-shadow:inset 0 0 0 2px #0f6cbd}
+.privrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;color:#424242;background:#f3f2f1;border-radius:6px;padding:6px 10px;margin:10px 0 4px}
+.privrow.on{background:#efe6fa;color:#5c2e91;font-weight:600}
+.privrow .btn{margin-left:auto;font-weight:400}
+.card.priv{border-left:3px solid #8764b8}
+.ptag{font-size:11px;color:#5c2e91;font-weight:600}
 #nav .nav-item.pover-t{box-shadow:inset 0 3px 0 #0f6cbd}
 #nav .nav-item.pover-b{box-shadow:inset 0 -3px 0 #0f6cbd}
 /* 휴대폰 화면 */
@@ -336,8 +344,8 @@ function merge(a, b){
 function create(c, obj){
   const t = now();
   const e = Object.assign({id: uid()}, obj, {deleted:false, createdBy:S.user, createdAt:Date.now()});
-  const pid = obj.planId || (obj.taskId && S.db.tasks[obj.taskId]?.planId);   // 비공개 플랜에 속한 항목은 priv 표시 → 공유 파일에 쓰지 않음
-  if ((c === 'plans' && obj.priv) || (pid && S.db.plans[pid]?.priv)) e.priv = true;
+  delete e.priv;                                      // 비공개 카드와 그 댓글·이력만 priv 표시 → 공유 파일에 쓰지 않음
+  if ((c === 'tasks' && obj.priv) || (obj.taskId && S.db.tasks[obj.taskId]?.priv)) e.priv = true;
   e._v = {}; for (const k of Object.keys(e)) if (k !== 'id' && k !== '_v') e._v[k] = t;
   S.db[c][e.id] = e; markDirty(e); return e;
 }
@@ -481,7 +489,7 @@ function statusHtml(){
   if (s.kind === 'auth') return `<span class="dot"></span>로그인이 만료되어 저장을 멈췄습니다. 수정한 내용은 이 기기에 보관 중입니다.<br><button class="btn primary" data-act="ms-relogin">다시 로그인</button>`;
   if (s.kind === 'saving') return `<span class="dot"></span>저장 중…<br>${where}`;
   if (s.kind === 'err') return `<span class="dot"></span>저장·동기화 오류: ${esc(s.msg)}<br>5초 후 다시 시도합니다.<br>${where}`;
-  return `<span class="dot"></span>동기화됨 ${s.at ? fmtTs(s.at).slice(11) : ''}<br>${where}`;
+  return `<span class="dot"></span>동기화됨 ${s.at ? fmtTs(s.at).slice(11) : ''}<br>${where}${S.p?.err ? `<br><span style="color:#a4262c">비공개 카드 저장·불러오기 재시도 중</span>` : ''}`;
 }
 
 /* =========================================================
@@ -655,14 +663,13 @@ async function gConnect(f){
   if (c && c.key === gKey() && c.db){ const m = merge(db, normDb(c.db)); fromCache = JSON.stringify(m) !== JSON.stringify(db); db = m; }
   const me = await gjson('/me?$select=id,displayName,userPrincipalName,mail');
   S.me = {id: me.id || '', email: (me.userPrincipalName || me.mail || '').toLowerCase(), name: me.displayName || ''};
-  S.g.acctCode = await acctCode(S.me.id);
-  S.g.owner = PRIV_OWNERS.includes(S.g.acctCode);      // 비공개 플랜은 지정한 계정만 사용
   pDrop();
   S.db = db; S.g.etag = etag; S.mode = 'graph'; S.dir = null; S.gErr = '';
   localStorage.setItem(LS_GF, JSON.stringify(f)); sessionStorage.removeItem(SS_SILENT);
   setStatus('ok');
   if (conf.length || fromCache || !etag){ S.g.confAt = 0; S.dirty = true; scheduleSave(); }
   afterLoad();
+  pLoad();                                            // 내 비공개 카드 불러오기(내 OneDrive 앱 폴더)
 }
 async function gStart(input){
   S.gBusy = true; S.gErr = ''; render();
@@ -672,61 +679,55 @@ async function gStart(input){
 }
 
 /* =========================================================
-   비공개 플랜 — 공유 폴더 소유자 본인만 사용
-   · 저장 위치: 본인 OneDrive의 앱 폴더(앱/팀플래너/private_plans.json). 공유 파일·백업에는 들어가지 않음
-   · 내용은 암호로 암호화(PBKDF2-SHA256 → AES-GCM 256). 암호를 잊으면 복구 불가
-   · 마지막 조작 후 10분이 지나면 자동으로 잠김(화면에서 비공개 항목을 모두 지움)
+   비공개 카드 — 작성자 본인만 보는 할 일 카드
+   · 저장 위치: 각자 본인 OneDrive의 앱 폴더(앱/팀플래너/private_cards.json). 팀 공유 파일·백업에는 들어가지 않음
+   · Microsoft 계정 권한으로 보호(다른 사람은 그 파일을 열 수 없음). 암호 없음
+   · 공개↔비공개 전환: 새 id로 사본을 만들고, 원래 쪽은 '영구 삭제' 표식(purged)으로 지움
+     → 다른 사람 기기에 남은 사본도 다음 병합 때 지워짐(영구 삭제 표식이 항상 우선)
    ========================================================= */
-const P_FILE = 'private_plans.json', P_ITER = 310000, P_IDLE = 10 * 60000, LS_PCACHE = 'teamPlanner.pCache';
+const P_FILE = 'private_cards.json', LS_PCACHE = 'teamPlanner.pcCache';
 const P_PATH = `/me/drive/special/approot:/${P_FILE}`;
-/* 비공개 플랜을 쓸 수 있는 계정의 '계정 코드'(Microsoft 계정 ID를 SHA-256으로 바꾼 값 앞 20자리. 이메일·ID 원문은 넣지 않음)
-   계정 코드는 로그인 후 '구성원 관리'의 내 이름 줄에 표시됨 */
-const PRIV_OWNERS = ['62a27da9200033eb1917'];
-const APP_VER = '2026-11-18e';                                   // 화면 왼쪽 아래에 표시(어느 버전이 열렸는지 확인용)
-const DIAG = new URLSearchParams(location.search).has('diag') || sessionStorage.getItem('teamPlanner.diag') === '1';   // 주소 끝 ?diag → 계정 코드·판정 표시
-if (DIAG) sessionStorage.setItem('teamPlanner.diag', '1');
-async function acctCode(id){
-  if (!id) return '';
-  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('teamPlanner:' + String(id).toLowerCase())));
-  return Array.from(h, b => b.toString(16).padStart(2, '0')).join('').slice(0, 20);
-}
-S.p = {key: null};
-const pOwner = () => S.mode === 'graph' && !!S.g.owner;
-const pOpen = () => !!S.p.key;
-function b64e(bytes){ let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); }
-function b64d(s){ const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
-async function pDerive(pw, salt, iter){
-  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey({name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter}, base, {name: 'AES-GCM', length: 256}, false, ['encrypt', 'decrypt']);
-}
-async function pEncrypt(obj, key = S.p.key, salt = S.p.salt, iter = S.p.iter){
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv}, key, new TextEncoder().encode(JSON.stringify(obj))));
-  return {app: 'teamPlanner-private', v: 1, kdf: 'PBKDF2-SHA256', iter, salt: b64e(salt), iv: b64e(iv), ct: b64e(ct)};
-}
-async function pDecrypt(env, key){   // 암호가 틀리면 예외(AES-GCM 인증 실패)
-  const pt = await crypto.subtle.decrypt({name: 'AES-GCM', iv: b64d(env.iv)}, key, b64d(env.ct));
-  const d = normDb(JSON.parse(new TextDecoder().decode(pt)));
+const APP_VER = '2026-12-05b';                                   // 화면 왼쪽 아래에 표시(어느 버전이 열렸는지 확인용)
+try { localStorage.removeItem('teamPlanner.pCache'); sessionStorage.removeItem('teamPlanner.diag'); } catch(e){}   // 없앤 비공개 플랜 기능의 흔적
+S.p = {};
+const pOn = () => S.mode === 'graph' && !!S.p.on;      // 내 비공개 카드 파일을 읽은 뒤에만 비공개 기능 사용(읽기 전 저장으로 덮어쓰지 않도록)
+async function pMeta(){ const r = await gfetch(P_PATH); const txt = await r.text(); if (r.status === 404) return null; if (!r.ok) throw gErr(r, txt); return JSON.parse(txt); }
+async function pFetch(meta){
+  const j = await gDownload(meta);
+  const d = normDb(j && j.db ? j.db : j);
   COLLS.forEach(c => Object.values(d[c]).forEach(e => e.priv = true));
   return d;
 }
-async function pMeta(){ const r = await gfetch(P_PATH); const txt = await r.text(); if (r.status === 404) return null; if (!r.ok) throw gErr(r, txt); return JSON.parse(txt); }
-async function pEnvelope(meta){ const j = await gDownload(meta); if (!j || !j.ct) throw new Error('비공개 파일 형식이 올바르지 않습니다.'); return j; }
-function pMarkDirty(){ if (!pOpen()) return; S.p.dirty = true; clearTimeout(S.p.timer); S.p.timer = setTimeout(pSave, 700); }
-/* 저장: 읽기 → 복호화·병합 → 암호화 → eTag가 그대로일 때만 쓰기 (다른 기기에서 고친 내용과 합침) */
+const pBody = () => JSON.stringify({app: 'teamPlanner-private-cards', v: 1, owner: S.me?.id || '', db: privDb(S.db)});
+async function pLoad(){
+  const P = S.p = {on: false, etag: null};
+  try {
+    const meta = await pMeta();
+    if (meta){ const d = await pFetch(meta); if (S.p !== P) return; S.db = merge(S.db, d); P.etag = meta.eTag; }
+    if (S.p !== P) return;
+    P.on = true;
+    const c = lsJson(LS_PCACHE);                         // 저장하지 못하고 남은 수정분(이 기기)
+    if (c && c.db && c.owner === (S.me?.id || '')){ const d = normDb(c.db); COLLS.forEach(k => Object.values(d[k]).forEach(e => e.priv = true)); S.db = merge(S.db, d); P.dirty = true; pSave(); }
+    render();
+  } catch(e){
+    P.err = e.message || String(e);
+    if (!e.auth) setTimeout(() => { if (S.p === P && S.mode === 'graph') pLoad(); }, 15000);
+  }
+}
+function pMarkDirty(){ if (!pOn()) return; S.p.dirty = true; clearTimeout(S.p.timer); S.p.timer = setTimeout(pSave, 700); }
+/* 저장: 읽기 → 병합 → eTag가 그대로일 때만 쓰기 (내 다른 기기에서 고친 내용과 합침) */
 async function pSave(){
-  if (!pOpen()) return;
+  if (!pOn()) return;
   if (S.p.saving){ S.p.again = true; return; }
   if (!S.p.dirty) return;
   const P = S.p; P.saving = true; P.dirty = false;
   try {
     for (let i = 0; ; i++){
       const meta = await pMeta();
-      if (meta && meta.eTag !== P.etag){ const d = await pDecrypt(await pEnvelope(meta), P.key); if (S.p !== P) throw new Error('잠김'); const b = JSON.stringify(privDb(S.db)); S.db = merge(S.db, d); P.etag = meta.eTag; if (JSON.stringify(privDb(S.db)) !== b) P.changed = true; }
-      if (S.p !== P) throw new Error('잠김');          // 잠근 뒤에는 (비어 있는) 화면 데이터로 덮어쓰지 않음
-      const body = JSON.stringify(await pEncrypt(privDb(S.db), P.key, P.salt, P.iter));
+      if (meta && meta.eTag !== P.etag){ const d = await pFetch(meta); if (S.p !== P) throw new Error('연결 해제됨'); const b = JSON.stringify(privDb(S.db)); S.db = merge(S.db, d); P.etag = meta.eTag; if (JSON.stringify(privDb(S.db)) !== b) P.changed = true; }
+      if (S.p !== P) throw new Error('연결 해제됨');
       const q = meta ? '' : '?@microsoft.graph.conflictBehavior=fail';
-      const r = await gfetch(`${P_PATH}:/content${q}`, {method: 'PUT', headers: Object.assign({'Content-Type': 'application/json'}, meta ? {'If-Match': meta.eTag} : {}), body});
+      const r = await gfetch(`${P_PATH}:/content${q}`, {method: 'PUT', headers: Object.assign({'Content-Type': 'application/json'}, meta ? {'If-Match': meta.eTag} : {}), body: pBody()});
       const txt = await r.text();
       if ((r.status === 412 || r.status === 409) && i < 5){ P.etag = '__stale__'; continue; }
       if (!r.ok) throw gErr(r, txt);
@@ -739,114 +740,71 @@ async function pSave(){
   }
   P.saving = false;
   if (P.again && S.p === P){ P.again = false; pSave(); }
-  else if (S.p === P){ if (P.changed){ P.changed = false; render(); } else renderNavOnly(); }
+  else if (S.p === P && P.changed){ P.changed = false; render(); }
+  else if (S.p === P) setStatus(S.status.kind, S.status.msg);
 }
-/* 저장 못 한 비공개 수정분은 이 기기에 '암호화한 채로' 보관했다가 다음에 잠금 해제할 때 합침 */
-async function pCacheSave(){
-  if (!pOpen() || !S.p.dirty) return;
-  try { localStorage.setItem(LS_PCACHE, JSON.stringify(Object.assign(await pEncrypt(privDb(S.db)), {owner: S.me?.id || ''}))); } catch(e){}
+/* 저장 못 한 비공개 수정분은 이 기기에 보관했다가 다음 연결 때 합침 */
+function pCacheSave(){
+  if (!pOn() || !S.p.dirty) return;
+  try { localStorage.setItem(LS_PCACHE, JSON.stringify({owner: S.me?.id || '', db: privDb(S.db)})); } catch(e){}
 }
 async function pPoll(){
-  if (!pOpen() || S.p.saving || S.p.dirty || S.p.locking) return;
+  if (S.mode !== 'graph') return;
+  if (!S.p.on){ return; }
+  if (S.p.saving || S.p.dirty) return;
   const P = S.p;
   try {
     const meta = await pMeta(); if (!meta || meta.eTag === P.etag) return;
-    const d = await pDecrypt(await pEnvelope(meta), P.key);
+    const d = await pFetch(meta);
     if (S.p !== P || P.saving || P.dirty) return;
     const before = JSON.stringify(privDb(S.db));
     S.db = merge(S.db, d); P.etag = meta.eTag;
     if (JSON.stringify(privDb(S.db)) !== before) render();
   } catch(e){}
 }
-async function pUnlock(pw){
-  const meta = await pMeta();
-  if (!meta) throw new Error('비공개 플랜 파일이 없습니다. 새로 만들어 주세요.');
-  const env = await pEnvelope(meta), salt = b64d(env.salt), iter = env.iter || P_ITER;
-  const key = await pDerive(pw, salt, iter);
-  let d; try { d = await pDecrypt(env, key); } catch(e){ throw new Error('암호가 맞지 않습니다.'); }
-  S.p = {key, salt, iter, etag: meta.eTag, act: Date.now()};
-  S.db = merge(S.db, d);
-  const c = lsJson(LS_PCACHE);                        // 이전에 저장하지 못한 수정분
-  if (c && c.ct && c.salt === env.salt && (!c.owner || c.owner === S.me?.id)){ try { S.db = merge(S.db, await pDecrypt(c, key)); S.p.dirty = true; pSave(); } catch(e){} }
-}
-async function pCreate(pw){
-  if (await pMeta()) throw new Error('이미 비공개 플랜 파일이 있습니다. 암호를 입력해 열어 주세요.');
-  const salt = crypto.getRandomValues(new Uint8Array(16)), key = await pDerive(pw, salt, P_ITER);
-  S.p = {key, salt, iter: P_ITER, etag: null, act: Date.now()};
-  localStorage.removeItem(LS_PCACHE);
-  const p = create('plans', {name: '내 비공개 플랜', priv: true}); create('buckets', {planId: p.id, name: '할 일', order: 0});
-  await pSave(); if (S.p.err) throw new Error('저장하지 못했습니다: ' + S.p.err);
-  S.ui.planId = p.id; S.ui.view = 'board';
-}
-async function pChangePw(cur, nw){
-  const env = await pEnvelope(await pMeta());
-  try { await pDecrypt(env, await pDerive(cur, b64d(env.salt), env.iter || P_ITER)); } catch(e){ throw new Error('현재 암호가 맞지 않습니다.'); }
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  S.p.key = await pDerive(nw, salt, P_ITER); S.p.salt = salt; S.p.iter = P_ITER;
-  localStorage.removeItem(LS_PCACHE);
-  S.p.dirty = true; await pSave(); if (S.p.err) throw new Error('저장하지 못했습니다: ' + S.p.err);
-}
-async function pReset(){
-  const meta = await pMeta();
-  if (meta){ const r = await gfetch(`/me/drive/items/${meta.id}`, {method: 'DELETE'}); if (!r.ok && r.status !== 404) throw gErr(r, await r.text()); }
-  localStorage.removeItem(LS_PCACHE); pDrop();
-}
-/* 잠금: 저장(실패하면 이 기기에 암호화 보관) 후 화면 데이터에서 비공개 항목을 모두 지움 */
-async function pLock(){
-  if (!pOpen() || S.p.locking) return;
-  const P = S.p; P.locking = true; clearTimeout(P.timer);
-  for (let i = 0; P.saving && i < 100; i++) await new Promise(r => setTimeout(r, 100));
-  if (P.dirty){ await pSave(); if (P.dirty) await pCacheSave(); }
-  if (S.p !== P) return;
-  pDrop(); render();
-}
 function pDrop(){
-  COLLS.forEach(c => { for (const [id, e] of Object.entries(S.db[c])) if (e.priv) delete S.db[c][id]; });
-  S.p = {key: null};
+  COLLS.forEach(c => { for (const [id, e] of Object.entries(S.db[c] || {})) if (e.priv) delete S.db[c][id]; });
+  clearTimeout(S.p.timer); S.p = {};
   if (S.ui.openTaskId && !S.db.tasks[S.ui.openTaskId]) S.ui.openTaskId = null;
   if (S.ui.cardPop && !S.db.tasks[S.ui.cardPop.id]) S.ui.cardPop = null;
-  if (S.modal && !S.modal.locked){ S.modal = null; $('#modal').className = ''; $('#modal').innerHTML = ''; }   // 비공개 내용이 보일 수 있는 창(이력·휴지통 등)도 닫음
-  hideMenu();
 }
-const pTouch = () => { if (pOpen()) S.p.act = Date.now(); };
-setInterval(() => { if (pOpen() && Date.now() - (S.p.act || 0) > P_IDLE) pLock(); }, 15000);
-['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(ev => document.addEventListener(ev, pTouch, {capture: true, passive: true}));
+/* 공개 ↔ 비공개 전환 */
+function cloneEnt(e, extra, priv){
+  const o = JSON.parse(JSON.stringify(e)); delete o._v; delete o.priv;
+  Object.assign(o, extra); if (priv) o.priv = true;
+  const t = now(); o._v = {}; for (const k of Object.keys(o)) if (k !== 'id' && k !== '_v') o._v[k] = t;
+  return o;
+}
+function stubEnt(c, id){
+  const old = S.db[c][id], t = now();
+  S.db[c][id] = Object.assign({id, purged: true, deleted: true, _v: {purged: t, deleted: t}}, old?.priv ? {priv: true} : {});
+  markDirty(S.db[c][id]);
+}
+function canPrivToggle(t){ return !!t && !t.deleted && pOn() && (t.priv || t.createdBy === S.user); }
+function setTaskPrivacy(id, priv){
+  const t = S.db.tasks[id]; if (!t || t.deleted || !!t.priv === priv) return;
+  if (!pOn()){ alert('비공개 카드 저장소를 아직 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.'); return; }
+  if (priv && t.createdBy !== S.user){ alert('작업을 만든 사람만 비공개로 바꿀 수 있습니다.'); return; }
+  const others = (t.assignees || []).filter(a => a !== S.user && isMember(a));
+  const msg = priv
+    ? `‘${t.title}’ 작업을 비공개로 바꿀까요?\n이제부터 나만 볼 수 있습니다.${others.length ? `\n담당자 중 나 외의 ${others.length}명은 빠집니다.` : ''}\n\n※ 이미 다른 사람이 봤을 수 있고, 지금까지의 일일 백업 파일에는 내용이 남아 있습니다.`
+    : `‘${t.title}’ 작업을 공개로 바꿀까요?\n팀원 모두가 볼 수 있게 됩니다.`;
+  if (!confirm(msg)) return;
+  const nid = uid();
+  const nt = cloneEnt(t, {id: nid, assignees: priv ? (t.assignees || []).filter(a => a === S.user) : (t.assignees || [])}, priv);
+  S.db.tasks[nid] = nt; markDirty(nt);
+  for (const c of ['comments', 'history']){
+    Object.values(S.db[c]).filter(x => x.taskId === id && !x.purged).forEach(x => {
+      const nx = cloneEnt(x, {id: uid(), taskId: nid}, priv); S.db[c][nx.id] = nx; markDirty(nx); stubEnt(c, x.id);
+    });
+  }
+  stubEnt('tasks', id);
+  logH(nid, '수정', '공개 범위', priv ? '공개' : '비공개', priv ? '비공개(나만 보기)' : '공개');
+  if (S.ui.openTaskId === id) S.ui.openTaskId = nid;
+  if (S.ui.cardPop?.id === id) S.ui.cardPop = null;
+  render();
+}
 function renderNavOnly(){ const n = $('#nav'); if (!n || S.drag) return; const t = document.createElement('div'); t.innerHTML = navHtml(); n.replaceWith(t.firstElementChild); }
-function privModal(mode){
-  openModal(() => {
-    const exists = mode !== 'create' && mode !== 'change';
-    if (mode === 'change') return {title: '비공개 플랜 암호 변경', body: `
-      <input type="password" class="full" id="pw-cur" placeholder="현재 암호" autocomplete="current-password" style="width:100%;margin-bottom:8px">
-      <input type="password" class="full" id="pw-new" placeholder="새 암호 (6자 이상)" autocomplete="new-password" style="width:100%;margin-bottom:8px">
-      <input type="password" class="full" id="pw-new2" data-key="pw-change" placeholder="새 암호 확인" autocomplete="new-password" style="width:100%">
-      ${S.p.msg ? `<div class="warn">${esc(S.p.msg)}</div>` : ''}
-      <div style="text-align:right;margin-top:12px"><button class="btn primary" data-act="pw-change" ${S.p.busy ? 'disabled' : ''}>${S.p.busy ? '처리 중…' : '암호 변경'}</button></div>`};
-    if (!exists) return {title: '비공개 플랜 만들기 — 암호 정하기', body: `
-      <p style="margin-top:0;line-height:1.6">비공개 플랜은 <b>내 OneDrive의 ‘앱 › 팀플래너’ 폴더</b>에 암호화해서 저장됩니다. 팀 공유 파일에는 들어가지 않아 다른 사람은 볼 수 없습니다.</p>
-      <div class="warn" style="margin-top:0">암호를 잊으면 누구도 내용을 되살릴 수 없습니다. 암호를 따로 적어 두세요.</div>
-      <input type="password" id="pw-new" placeholder="암호 (6자 이상)" autocomplete="new-password" style="width:100%;margin:12px 0 8px">
-      <input type="password" id="pw-new2" data-key="pw-create" placeholder="암호 확인" autocomplete="new-password" style="width:100%">
-      ${S.p.msg ? `<div class="warn">${esc(S.p.msg)}</div>` : ''}
-      <div style="text-align:right;margin-top:12px"><button class="btn primary" data-act="pw-create" ${S.p.busy ? 'disabled' : ''}>${S.p.busy ? '만드는 중…' : '만들기'}</button></div>`};
-    return {title: '🔒 비공개 플랜 열기', body: `
-      <p style="margin-top:0">비공개 플랜 암호를 입력하세요. 마지막 조작 후 10분이 지나면 다시 잠깁니다.</p>
-      <input type="password" id="pw-in" data-key="pw-unlock" placeholder="암호" autocomplete="current-password" style="width:100%">
-      ${S.p.msg ? `<div class="warn">${esc(S.p.msg)}</div>` : ''}
-      <div style="display:flex;align-items:center;margin-top:12px"><button class="linkbtn" data-act="pw-forgot">암호를 잊었어요</button><span style="flex:1"></span><button class="btn primary" data-act="pw-unlock" ${S.p.busy ? 'disabled' : ''}>${S.p.busy ? '여는 중…' : '열기'}</button></div>`};
-  });
-  S.modal.priv = mode === 'change';
-  setTimeout(() => $('#modal input[type=password]')?.focus(), 30);
-}
-async function pRun(fn, okMsg){
-  S.p.busy = true; S.p.msg = ''; refreshModal(true);
-  try { await fn(); S.p.busy = false; S.p.msg = ''; S.modal = null; closeModal(); render(); if (okMsg) setTimeout(() => alert(okMsg), 50); }
-  catch(e){ S.p.busy = false; S.p.msg = e.auth ? '로그인이 만료되었습니다. 다시 로그인해 주세요.' : (e.message || String(e)); refreshModal(true); setTimeout(() => $('#modal input[type=password]')?.focus(), 30); }
-}
-async function pOpenFlow(){
-  S.p.msg = '';
-  try { privModal((await pMeta()) ? 'unlock' : 'create'); }
-  catch(e){ alert('비공개 플랜 파일을 확인하지 못했습니다: ' + (e.message || e)); }
-}
 
 /* ---------- connect ---------- */
 async function pickFolder(){
@@ -951,8 +909,7 @@ function render(){
   saveUi();
   if (!S.mode){ renderStart(); return; }
   if (S.drag){ S.renderPending = true; return; }
-  if (curPlan() == null && S.ui.view !== 'my' && plans().length) S.ui.planId = (plans().find(p => !p.priv) || plans()[0]).id;
-  if (curPlan()?.priv && S.ui.groupBy === 'assignee') S.ui.groupBy = 'bucket';     // 비공개 플랜은 담당자 지정 불가
+  if (curPlan() == null && S.ui.view !== 'my' && plans().length) S.ui.planId = plans()[0].id;
   saveScroll();
   $('#app').innerHTML = navHtml() + `<main id="main">${mainHtml()}</main>`;
   restoreScroll();
@@ -1007,12 +964,7 @@ function navHtml(){
     <div class="brand">▦ 팀 플래너</div>
     <div class="nav-item ${S.ui.view === 'my' ? 'active' : ''}" data-act="my">👤 내 작업</div>
     <div class="nav-sec">플랜 <button class="ib" data-act="plan-add" title="새 플랜">＋</button></div>
-    <div class="plans">${plans().filter(p => !p.priv).map(planItem).join('')}</div>
-    ${pOwner() ? (pOpen()
-      ? `<div class="nav-sec">🔓 비공개 플랜 <button class="ib" data-act="priv-add" title="새 비공개 플랜">＋</button><button class="ib" data-act="priv-menu" title="비공개 플랜 메뉴">⋯</button></div>
-         <div class="plans">${plans().filter(p => p.priv).map(planItem).join('') || '<div class="muted" style="padding:4px 16px">비공개 플랜이 없습니다.</div>'}</div>
-         <div class="nav-item" data-act="priv-lock" title="마지막 조작 후 10분이 지나면 자동으로 잠깁니다">🔒 지금 잠그기${S.p.err ? ' <span style="color:#d13438">· 저장 오류</span>' : S.p.saving ? ' <span class="muted">· 저장 중</span>' : ''}</div>`
-      : `<div class="nav-item" data-act="priv-open" title="암호를 입력해 엽니다">🔒 비공개 플랜</div>`) : ''}
+    <div class="plans">${plans().map(planItem).join('')}</div>
     <div class="nav-bottom">
       <div class="nav-item" data-act="members">👥 구성원 관리 (${members().length})</div>
       <div class="nav-item" data-act="activity">🕘 활동 로그</div>
@@ -1034,13 +986,13 @@ function mainHtml(){
   const p = curPlan(); if (!p) return `<button class="ib mnav" data-act="nav-toggle">☰</button><div class="empty">플랜이 없습니다. 왼쪽 ‘＋’로 새 플랜을 만드세요.</div>`;
   const v = S.ui.view, n = fCount();
   return `<header class="ph">
-    <div class="ph-top"><button class="ib mnav" data-act="nav-toggle" title="메뉴">☰</button>${planDot(p, true)}<div class="ptitle" data-act="plan-rename" title="클릭하여 이름 변경">${esc(p.name)}</div>${p.priv ? '<span class="tag k" title="나만 볼 수 있는 플랜">🔒 비공개</span>' : ''}
+    <div class="ph-top"><button class="ib mnav" data-act="nav-toggle" title="메뉴">☰</button>${planDot(p, true)}<div class="ptitle" data-act="plan-rename" title="클릭하여 이름 변경">${esc(p.name)}</div>
       <div class="tabs">${[['board','보드'],['grid','그리드'],['schedule','일정']].map(([k,t]) => `<div class="tab ${v === k ? 'active' : ''}" data-act="view" data-v="${k}">${t}</div>`).join('')}</div>
       <div class="ph-right">
         <input class="search" data-inp="search" placeholder="🔍 작업 검색" value="${esc(S.ui.filters.text)}">
         ${doneBtn()}
         <button class="btn ${n ? 'on' : ''}" data-act="filter">필터${n ? ` (${n})` : ''}</button>
-        ${v === 'board' ? `<span class="gb">그룹화 <select data-chg="groupby">${[['bucket','버킷'],['assignee','담당자'],['labels','레이블'],['due','마감일']].filter(([k]) => !(p.priv && k === 'assignee')).map(([k,t]) => `<option value="${k}" ${S.ui.groupBy === k ? 'selected' : ''}>${t}</option>`).join('')}</select></span>` : ''}
+        ${v === 'board' ? `<span class="gb">그룹화 <select data-chg="groupby">${[['bucket','버킷'],['assignee','담당자'],['labels','레이블'],['due','마감일']].map(([k,t]) => `<option value="${k}" ${S.ui.groupBy === k ? 'selected' : ''}>${t}</option>`).join('')}</select></span>` : ''}
         <button class="ib" data-act="plan-menu" title="플랜 메뉴">⋯</button>
       </div></div>
     ${S.ui.fltOpen ? filterHtml(p.id) : ''}
@@ -1054,7 +1006,7 @@ function filterHtml(pid){
   return `<div class="fpanel" data-keep>
     <div class="fhead">필터 <button class="linkbtn" data-act="flt-clear">모두 지우기</button></div>
     <div class="fsec"><h4>마감일</h4>${DUE_GROUPS.map(d => opt('due', d.k, d.t)).join('')}</div>
-    ${S.db.plans[pid]?.priv ? '' : `<div class="fsec"><h4>담당자</h4>${opt('assignees','none','담당자 없음')}${members().map(m => opt('assignees', m.id, avatar(m.id,'sm') + esc(m.name))).join('')}</div>`}
+    <div class="fsec"><h4>담당자</h4>${opt('assignees','none','담당자 없음')}${members().map(m => opt('assignees', m.id, avatar(m.id,'sm') + esc(m.name))).join('')}</div>
     <div class="fsec"><h4>레이블</h4>${opt('labels','none','레이블 없음')}${labelsOf(pid).map(l => opt('labels', l.id, lchip(l.id))).join('')}</div>
     <div class="fsec"><h4>버킷</h4>${buckets(pid).map(b => opt('buckets', b.id, esc(b.name))).join('')}</div>
   </div>`;
@@ -1101,13 +1053,13 @@ function chkBtn(t, cls = ''){ return `<button class="chk ${cls} ${t.done ? 'on' 
 function cardHtml(t, g){
   const ls = (t.labels||[]).filter(isLabel), as = (t.assignees||[]).filter(isMember);
   const cl = t.checklist || [], nc = act('comments').filter(c => c.taskId === t.id).length;
-  const meta = [dueHtml(t), cl.length ? `<span title="체크리스트">☑ ${cl.filter(i => i.done).length}/${cl.length}</span>` : '', t.notes ? '<span title="메모">≡</span>' : '', (t.links||[]).length ? `<span title="첨부·링크">🔗 ${t.links.length}</span>` : '', nc ? `<span title="댓글">💬 ${nc}</span>` : ''].join('');
-  return `<div class="card ${S.ui.openTaskId === t.id ? 'sel' : ''} ${t.done ? 'done' : ''}" draggable="true" data-drag-task="${t.id}" data-task="${t.id}" data-g="${esc(g)}" data-act="task-open" data-id="${t.id}">
+  const meta = [t.priv ? '<span class="ptag" title="나만 볼 수 있는 작업">🔒 비공개</span>' : '', dueHtml(t), cl.length ? `<span title="체크리스트">☑ ${cl.filter(i => i.done).length}/${cl.length}</span>` : '', t.notes ? '<span title="메모">≡</span>' : '', (t.links||[]).length ? `<span title="첨부·링크">🔗 ${t.links.length}</span>` : '', nc ? `<span title="댓글">💬 ${nc}</span>` : ''].join('');
+  return `<div class="card ${S.ui.openTaskId === t.id ? 'sel' : ''} ${t.done ? 'done' : ''} ${t.priv ? 'priv' : ''}" draggable="true" data-drag-task="${t.id}" data-task="${t.id}" data-g="${esc(g)}" data-act="task-open" data-id="${t.id}">
     ${ls.length ? `<div class="lbls">${ls.map(id => lchip(id)).join('')}</div>` : ''}
     <div class="ct-row">${chkBtn(t)}<div class="ct">${esc(t.title)}</div></div>
     ${meta ? `<div class="cmeta">${meta}</div>` : ''}
     <div class="cfoot"><div class="avs">${as.map(id => avatar(id,'sm')).join('')}</div><span class="sp"></span>
-      ${t.priv ? '' : `<button class="addchip csm" data-act="card-asg" data-id="${t.id}">＋ 담당자</button>`}
+      <button class="addchip csm" data-act="card-asg" data-id="${t.id}">＋ 담당자</button>
       <button class="addchip csm" data-act="card-lbl" data-id="${t.id}">＋ 레이블</button>
       <button class="addchip csm" data-act="card-date" data-id="${t.id}">＋ 날짜</button>
       <button class="ib" data-act="card-menu" data-id="${t.id}" title="메뉴">⋯</button></div>
@@ -1137,7 +1089,7 @@ function gridHtml(ts, withPlan){
   return `<div class="gridwrap"><table class="grid"><thead><tr>${cols.map(([c,t]) => `<th data-act="sort" data-k="${c}">${t}${c === k ? (dir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('')}</tr></thead><tbody>
     ${rows.map(t => { const cl = t.checklist||[]; return `<tr class="row" data-task="${t.id}" data-act="task-open" data-id="${t.id}">
       <td style="width:44px">${chkBtn(t)}</td>
-      <td class="ttl ${t.done ? 'done-t' : ''}">${esc(t.title)}</td>
+      <td class="ttl ${t.done ? 'done-t' : ''}">${t.priv ? '🔒 ' : ''}${esc(t.title)}</td>
       ${withPlan ? `<td>${esc(S.db.plans[t.planId]?.name)}</td>` : ''}
       <td>${esc(S.db.buckets[effBucket(t)]?.name || '')}</td>
       <td><div class="avs">${(t.assignees||[]).filter(isMember).map(id => avatar(id,'sm')).join('')}</div></td>
@@ -1175,7 +1127,9 @@ function renderPanel(){
   const ae = document.activeElement;
   if (el.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && ae.type !== 'checkbox'){ S.panelPending = true; return; }
   S.panelPending = false;
-  el.innerHTML = panelHtml(t); el.classList.add('open');
+  const keepCl = el.dataset.tid === t.id ? (el.querySelector('.cl-add')?.value || '') : '';   // 다시 그려도 입력 중이던 체크리스트 글자 유지
+  el.innerHTML = panelHtml(t); el.classList.add('open'); el.dataset.tid = t.id;
+  if (keepCl){ const i = el.querySelector('.cl-add'); if (i) i.value = keepCl; }
 }
 function panelHtml(t){
   const p = S.db.plans[t.planId], bid = effBucket(t), as = (t.assignees||[]).filter(isMember), ls = (t.labels||[]).filter(isLabel);
@@ -1187,11 +1141,12 @@ function panelHtml(t){
     <div class="pn-b">
       <div class="pn-trow ${t.done ? 'done' : ''}">${chkBtn(t, 'big')}<input class="pn-title" data-chg="t-title" value="${esc(t.title)}"></div>
       ${t.done ? `<div class="muted" style="margin:2px 0 0 30px">완료: ${esc(memberName(t.doneBy))} · ${fmtTs(t.doneAt)}</div>` : ''}
-      ${t.priv ? '<div class="row muted">🔒 비공개 플랜의 작업은 담당자를 지정할 수 없습니다.</div>' : `<div class="row"><label>담당자</label><div class="chips">
+      ${t.priv || canPrivToggle(t) ? `<div class="privrow ${t.priv ? 'on' : ''}">${t.priv ? '🔒 비공개 — 나만 볼 수 있는 작업입니다.' : '🌐 공개 — 팀원 모두가 봅니다.'}${canPrivToggle(t) ? `<button class="btn" data-act="priv-toggle" data-id="${t.id}">${t.priv ? '공개로 전환' : '🔒 비공개로 전환'}</button>` : ''}</div>` : ''}
+      <div class="row"><label>담당자${t.priv ? ' <span class="muted">(비공개 작업은 나만 지정 가능)</span>' : ''}</label><div class="chips">
         ${as.map(id => `<span class="achip">${avatar(id,'sm')}${esc(memberName(id))}<button class="x" data-act="asg-remove" data-m="${id}" title="제거">✕</button></span>`).join('')}
         <button class="addchip" data-act="pop" data-p="asg">＋ 담당자</button></div>
         ${S.ui.pop === 'asg' ? `<div class="pop" data-keep>${popHtml(t, 'asg')}</div>` : ''}
-      </div>`}
+      </div>
       <div class="row"><label>레이블</label><div class="chips">${ls.map(id => lchip(id, true)).join('')}<button class="addchip" data-act="pop" data-p="lbl">＋ 레이블</button></div>
         ${S.ui.pop === 'lbl' ? `<div class="pop" data-keep>${popHtml(t, 'lbl')}</div>` : ''}
       </div>
@@ -1203,7 +1158,7 @@ function panelHtml(t){
       <div class="row"><label>메모</label><textarea data-chg="t-notes" rows="5" placeholder="설명 입력">${esc(t.notes || '')}</textarea></div>
       <div class="row"><label>체크리스트 ${cl.length ? `<span class="muted">${cl.filter(i => i.done).length}/${cl.length}</span>` : ''}</label>
         ${cl.map(i => `<div class="cl-i ${i.done ? 'done' : ''}"><input type="checkbox" data-chg="cl-done" data-i="${i.id}" ${i.done ? 'checked' : ''}><input type="text" data-chg="cl-text" data-i="${i.id}" value="${esc(i.text)}"><button class="ib" data-act="cl-del" data-i="${i.id}" title="삭제">✕</button></div>`).join('')}
-        <input class="cl-add" data-key="cl-add" placeholder="＋ 항목 추가 후 Enter"></div>
+        <div class="cl-addrow"><input class="cl-add" data-key="cl-add" enterkeyhint="done" placeholder="＋ 항목 입력 후 Enter 또는 ‘추가’"><button class="btn" data-act="cl-add">추가</button></div></div>
       <div class="row"><label>첨부·링크</label>
         ${(t.links||[]).map(l => `<div class="ln-i">🔗<a href="${esc(linkHref(l.url))}" target="_blank" rel="noopener" title="${esc(l.url)}">${esc(l.name || l.url)}</a><button class="ib" data-act="link-del" data-i="${l.id}" title="삭제">✕</button></div>`).join('')}
         <div class="linkadd"><input id="ln-url" placeholder="URL 또는 파일 경로"><input id="ln-name" placeholder="표시 이름(선택)"><button class="btn" data-act="link-add">추가</button></div></div>
@@ -1254,7 +1209,7 @@ function popHtml(t, type){
   }
   if (type === 'asg'){
     const as = (t.assignees||[]).filter(isMember);
-    return members().map(m => `<label class="popi"><input type="checkbox" data-chg="asg" data-t="${t.id}" data-m="${m.id}" ${as.includes(m.id) ? 'checked' : ''}>${avatar(m.id,'sm')}${esc(m.name)}</label>`).join('') || '<div class="muted">구성원이 없습니다.</div>';
+    return (t.priv ? members().filter(m => m.id === S.user) : members()).map(m => `<label class="popi"><input type="checkbox" data-chg="asg" data-t="${t.id}" data-m="${m.id}" ${as.includes(m.id) ? 'checked' : ''}>${avatar(m.id,'sm')}${esc(m.name)}</label>`).join('') || '<div class="muted">구성원이 없습니다.</div>';
   }
   const ls = (t.labels||[]).filter(isLabel), n = labelsOf(t.planId).length;
   return `${labelsOf(t.planId).map(l => `<label class="popi"><input type="checkbox" data-chg="lbl" data-t="${t.id}" data-l="${l.id}" ${ls.includes(l.id) ? 'checked' : ''}>${lchip(l.id)}</label>`).join('') || '<div class="muted" style="padding:4px 6px">아직 레이블이 없습니다.</div>'}
@@ -1340,7 +1295,6 @@ function trashModal(){
 function membersModal(){
   openModal(() => ({title:`구성원 관리 <span class="muted" style="margin-left:8px;font-weight:400">${members().length}명</span>`, body: `
     ${members().map(m => `<div class="mrow">${avatar(m.id)}<input type="text" data-chg="mem-name" data-id="${m.id}" value="${esc(m.name)}"><span style="min-width:170px;font-size:13px;word-break:break-all;color:${m.email ? '#0f548c' : '#a19f9d'}" title="연동된 Microsoft 계정">${m.email ? '☁ ' + esc(m.email) : '계정 미연결'}</span>${m.id === S.user ? '<span class="muted">나</span>' : `<button class="btn danger" data-act="mem-del" data-id="${m.id}">삭제</button>`}</div>`).join('')}
-    ${(pOwner() || DIAG) && S.g.acctCode ? `<div class="mrow" style="margin-top:6px;font-size:13px">내 계정 코드 <code style="background:#f3f2f1;padding:2px 6px;border-radius:4px;user-select:all">${esc(S.g.acctCode)}</code><button class="btn" data-act="copy-code">복사</button><span class="muted">${S.g.owner ? '비공개 플랜 사용 가능' : '비공개 플랜 미지정 계정'} · 로그인 ${esc(S.me?.email || '')}</span></div>` : ''}
     <div class="mrow" style="margin-top:10px"><input type="text" id="mem-new" data-key="mem-add" placeholder="새 구성원 이름"><button class="btn primary" data-act="mem-add">추가</button></div>
     <div class="muted" style="margin-top:8px;line-height:1.6">구성원은 모든 플랜에서 담당자로 지정할 수 있습니다. 삭제해도 기존 이력의 이름은 남습니다.<br>Microsoft 계정과 이름은 1:1로 연결되며, 연결된 계정은 바꿀 수 없습니다(이름만 변경 가능). 여기서 추가한 이름은 ‘계정 미연결’ 상태로, 그 사람이 처음 로그인할 때 한 번 연결할 수 있습니다.</div>`}));
 }
@@ -1369,6 +1323,7 @@ function taskMenu(id, x, y){
     {label:'📝 열기', fn:() => openTask(id)},
     {label:'🕘 변경 이력', fn:() => historyModal(id)},
     {label:'⧉ 복제', fn:() => dupTask(id)},
+    ...(canPrivToggle(S.db.tasks[id]) ? [{label: S.db.tasks[id].priv ? '🌐 공개로 전환' : '🔒 비공개로 전환 (나만 보기)', fn:() => setTaskPrivacy(id, !S.db.tasks[id].priv)}] : []),
     {sep:true},
     {label:'🗂 다른 버킷으로 이동', fn:() => moveModal(id)},
     {label:'📋 다른 플랜으로 이동', fn:() => planMoveModal('task', id)},
@@ -1393,7 +1348,7 @@ function newTask(g, title){
 }
 function dupTask(id){
   const s = S.db.tasks[id]; if (!s) return;
-  const t = create('tasks', {planId:s.planId, bucketId:effBucket(s), title: s.title + ' (복사본)', assignees:[...(s.assignees||[])], labels:[...(s.labels||[])], start:s.start||'', due:s.due||'', notes:s.notes||'', checklist:(s.checklist||[]).map(i => ({...i, id:uid()})), links:(s.links||[]).map(l => ({...l, id:uid()})), order:(s.order||0) + 0.001, updatedBy:S.user, updatedAt:Date.now()});
+  const t = create('tasks', {planId:s.planId, bucketId:effBucket(s), title: s.title + ' (복사본)', assignees:[...(s.assignees||[])], labels:[...(s.labels||[])], start:s.start||'', due:s.due||'', notes:s.notes||'', checklist:(s.checklist||[]).map(i => ({...i, id:uid()})), links:(s.links||[]).map(l => ({...l, id:uid()})), order:(s.order||0) + 0.001, updatedBy:S.user, updatedAt:Date.now(), ...(s.priv ? {priv:true} : {})});   // 비공개 작업의 복사본도 비공개
   logH(t.id, '생성', '작업', '', `${t.title} (‘${s.title}’에서 복제)`);
   render();
 }
@@ -1467,7 +1422,7 @@ function moveToBucket(id, bid){
   closeModal(); render();
 }
 /* ---------- 다른 플랜으로 이동 (카드·버킷) ----------
-   · 공유 플랜끼리, 비공개 플랜끼리만 이동 가능(공유↔비공개 금지)
+   · 비공개 카드는 옮겨도 비공개 그대로(작성자 파일 안에서 플랜만 바뀜)
    · 카드: 이름이 같은 버킷 → 없으면 첫 번째 버킷의 맨 위
    · 레이블: 같은 이름 레이블에 연결, 없으면 같은 이름·색으로 새로 만듦
    · 버킷: 안의 카드(완료 포함)와 함께 맨 오른쪽으로. 원래 플랜에 버킷이 없어지면 '할 일' 자동 생성 */
@@ -1491,7 +1446,6 @@ function moveTaskCore(t, toPid, toBid, order){
   const ls = mapLabels(t.labels, toPid);
   setF('tasks', t.id, 'planId', toPid); setF('tasks', t.id, 'bucketId', toBid); setF('tasks', t.id, 'order', order);
   if (!same(ls, t.labels || [])) setF('tasks', t.id, 'labels', ls);
-  if (S.db.plans[toPid].priv && (t.assignees || []).length) setF('tasks', t.id, 'assignees', []);
   touch(t.id);
   Object.values(S.db.history).forEach(h => { if (h.taskId === t.id && !h.purged && h.planId !== toPid) setF('history', h.id, 'planId', toPid); });   // 이력도 카드를 따라감
   logH(t.id, '이동', '플랜', fromName, S.db.plans[toPid].name);
@@ -1526,7 +1480,7 @@ function planMoveModal(kind, id){
     return {title: `다른 플랜으로 이동 — ${esc(kind === 'task' ? src.title : src.name)}`, body: (list.length
       ? list.map(p => `<div class="mrow"><button class="btn" style="flex:1;text-align:left;display:flex;align-items:center;gap:8px;padding:8px 12px" data-act="plan-move-to" data-k="${kind}" data-id="${id}" data-p="${p.id}">${planDot(p)}${esc(p.name)}</button></div>`).join('')
       : '<div class="muted">옮길 수 있는 플랜이 없습니다.</div>')
-      + `<div class="muted" style="margin-top:8px">${S.db.plans[src.planId]?.priv ? '비공개 플랜끼리만 옮길 수 있습니다.' : '공유 플랜끼리만 옮길 수 있습니다. 비공개 플랜으로는 옮길 수 없습니다.'}</div>`};
+      };
   });
 }
 /* 플랜 순서 바꾸기 (공유 플랜끼리, 비공개 플랜끼리 따로) */
@@ -1560,6 +1514,7 @@ function dropTask(id, from, to, beforeId){
   updateTask(id, 'order', orderBetween(list, beforeId), {noLog:true, noRender:true});
   if (gb === 'bucket') updateTask(id, 'bucketId', to, {noRender:true});
   else if (gb === 'assignee' || gb === 'labels'){
+    if (gb === 'assignee' && t.priv && to !== 'none' && to !== S.user){ alert('비공개 작업은 나만 담당자로 지정할 수 있습니다.'); render(); return; }
     const f = gb === 'assignee' ? 'assignees' : 'labels'; let arr = [...(t[f] || [])];
     if (from !== to){ if (from !== 'none') arr = arr.filter(x => x !== from); if (to !== 'none' && !arr.includes(to)) arr.push(to); if (to === 'none' && from === 'none') arr = []; }
     updateTask(id, f, arr, {noRender:true});
@@ -1591,7 +1546,7 @@ const ACT = {
   'ms-logout': () => msLogout(),
   'gf-connect': () => { const v = $('#gf-in')?.value || ''; S.gInput = v; if (v.trim()) gStart(v); },
   'gf-retry': async () => { S.gBusy = true; S.gErr = ''; render(); try { await gConnect(gFolder()); } catch(e){ S.gErr = e.message || String(e); } S.gBusy = false; if (S.mode !== 'graph') render(); },
-  'gf-change': async () => { if ((S.dirty || S.p.dirty) && !confirm('아직 저장되지 않은 변경이 있습니다. 그래도 연결을 해제할까요?')) return; await pLock(); pDrop(); localStorage.removeItem(LS_GF); localStorage.removeItem(LS_GCACHE); S.mode = null; S.g = {}; S.db = emptyDb(); render(); },
+  'gf-change': async () => { if ((S.dirty || S.p.dirty) && !confirm('아직 저장되지 않은 변경이 있습니다. 그래도 연결을 해제할까요?')) return; if (S.p.dirty) await pSave(); pDrop(); localStorage.removeItem(LS_GF); localStorage.removeItem(LS_GCACHE); S.mode = null; S.g = {}; S.db = emptyDb(); render(); },
   'nav-toggle': () => document.body.classList.toggle('navopen'),
   'task-move': el => moveModal(el.dataset.id),
   'move-to': el => moveToBucket(el.dataset.id, el.dataset.b),
@@ -1648,27 +1603,9 @@ const ACT = {
   'trash': () => trashModal(),
   'activity': () => activityModal(),
   'export-csv': () => exportCsv(),
-  'export-json': () => download(`planner_data_백업_${today().replace(/-/g,'')}.json`, JSON.stringify(pubDb(S.db), null, 1), 'application/json'),   // 비공개 플랜은 넣지 않음
-  'priv-open': () => pOpenFlow(),
-  'copy-code': async el => { try { await navigator.clipboard.writeText(S.g.acctCode); el.textContent = '복사됨'; } catch(e){ prompt('계정 코드를 복사하세요', S.g.acctCode); } },
-  'priv-lock': () => pLock(),
-  'priv-add': () => { if (!pOpen()) return; const n = prompt('새 비공개 플랜 이름'); if (!n || !n.trim()) return; const p = create('plans', {name: n.trim(), priv: true}); create('buckets', {planId: p.id, name: '할 일', order: 0}); S.ui.planId = p.id; S.ui.view = 'board'; render(); },
-  'priv-menu': el => { const r = el.getBoundingClientRect(); showMenu(r.left, r.bottom + 2, [
-      {label: '🔑 암호 변경', fn: () => { S.p.msg = ''; privModal('change'); }},
-      {label: '🔒 지금 잠그기', fn: () => pLock()}]); },
-  'pw-unlock': () => { const v = $('#pw-in')?.value || ''; if (!v) return; pRun(() => pUnlock(v)); },
-  'pw-create': () => { const a = $('#pw-new')?.value || '', b = $('#pw-new2')?.value || '';
-    if (a.length < 6){ S.p.msg = '암호는 6자 이상으로 정해 주세요.'; refreshModal(true); return; }
-    if (a !== b){ S.p.msg = '두 암호가 서로 다릅니다.'; refreshModal(true); return; }
-    pRun(() => pCreate(a), '비공개 플랜을 만들었습니다. 암호를 잊으면 되살릴 수 없으니 따로 적어 두세요.'); },
-  'pw-change': () => { const c = $('#pw-cur')?.value || '', a = $('#pw-new')?.value || '', b = $('#pw-new2')?.value || '';
-    if (a.length < 6){ S.p.msg = '새 암호는 6자 이상으로 정해 주세요.'; refreshModal(true); return; }
-    if (a !== b){ S.p.msg = '새 암호 두 칸이 서로 다릅니다.'; refreshModal(true); return; }
-    pRun(() => pChangePw(c, a), '암호를 바꿨습니다.'); },
-  'pw-forgot': () => {
-    if (!confirm('암호를 잊으면 비공개 플랜 내용을 되살릴 방법이 없습니다.\n비공개 플랜을 모두 지우고 새 암호로 다시 시작할까요?')) return;
-    if (prompt('정말 지우려면 ‘삭제’라고 입력하세요.') !== '삭제') return;
-    pRun(async () => { await pReset(); }).then(() => { if (!S.p.msg) { S.p.msg = ''; privModal('create'); } }); },
+  'export-json': () => download(`planner_data_백업_${today().replace(/-/g,'')}.json`, JSON.stringify(pubDb(S.db), null, 1), 'application/json'),   // 비공개 카드는 넣지 않음
+  'cl-add': () => clAdd(),
+  'priv-toggle': el => { const t = S.db.tasks[el.dataset.id]; if (t) setTaskPrivacy(t.id, !t.priv); },
   'switch-user': () => S.mode === 'graph' ? ACT['rename-me']() : userModal(),
   'rename-me': () => { const m = S.db.members[S.user]; if (!m) return; const n = prompt('내 이름(표시 명칭) 바꾸기', m.name); if (n && n.trim() && n.trim() !== m.name){ setF('members', m.id, 'name', n.trim()); render(); } },
   'acct-new': () => { const n = $('#acct-name').value.trim(); if (!n || acctMember()) return; const m = create('members', {name:n, email:S.me.email, msId:S.me.id}); S.db.members[m.id].createdBy = m.id; acctBind(m.id); },
@@ -1726,7 +1663,7 @@ const CHG = {
   't-start': el => setDate(el, 'start'),
   't-due': el => setDate(el, 'due'),
   't-notes': el => updateTask(S.ui.openTaskId, 'notes', el.value),
-  'asg': el => { const t = S.db.tasks[el.dataset.t || S.ui.openTaskId]; if (!t || t.priv) return; let a = (t.assignees||[]).filter(x => x !== el.dataset.m); if (el.checked) a.push(el.dataset.m); updateTask(t.id, 'assignees', a); },
+  'asg': el => { const t = S.db.tasks[el.dataset.t || S.ui.openTaskId]; if (!t || (t.priv && el.dataset.m !== S.user)) return; let a = (t.assignees||[]).filter(x => x !== el.dataset.m); if (el.checked) a.push(el.dataset.m); updateTask(t.id, 'assignees', a); },
   'lbl': el => { const t = S.db.tasks[el.dataset.t || S.ui.openTaskId]; let a = (t.labels||[]).filter(x => x !== el.dataset.l); if (el.checked) a.push(el.dataset.l); updateTask(t.id, 'labels', a); },
   'cl-done': el => { const t = S.db.tasks[S.ui.openTaskId], cl = (t.checklist||[]).map(i => i.id === el.dataset.i ? {...i, done: el.checked} : i), it = cl.find(i => i.id === el.dataset.i);
     updateTask(t.id, 'checklist', cl, {noLog:true, noRender:true}); logH(t.id, '수정', `체크리스트: ${it.text}`, el.checked ? '미완료' : '완료', el.checked ? '완료' : '미완료'); render(); },
@@ -1738,23 +1675,39 @@ const CHG = {
 };
 document.addEventListener('change', e => { const el = e.target.closest('[data-chg]'); if (el && CHG[el.dataset.chg]) CHG[el.dataset.chg](el, e); });
 document.addEventListener('input', e => { if (e.target.dataset.inp === 'search'){ S.ui.filters.text = e.target.value; renderContent(); } });
+/* 입력칸에서 Enter(휴대폰 키보드의 완료·이동 키 포함) 처리 */
+function keyEnter(el){
+  const k = el?.dataset?.key; if (!k) return;
+  const t0 = Date.now(); if (el._enterAt && t0 - el._enterAt < 250) return; el._enterAt = t0;   // 같은 Enter가 두 번 들어오는 브라우저 대비
+  if (k === 'newtask'){ if (!el.value.trim()) return; newTask(el.dataset.g, el.value); render(); }
+  else if (k === 'newbucket') addBucket(el.value);
+  else if (k === 'cl-add') clAdd(el);
+  else if (k === 'lbl-new') ACT['lbl-new'](el);
+  else if (k === 'mem-add') ACT['mem-add']();
+  else if (k === 'lm-add') ACT['lm-add']();
+  else if (k === 'user-new') ACT['user-new']();
+  else if (k === 'gf-in') ACT['gf-connect']();
+  else if (k === 'acct-new') ACT['acct-new']();
+}
+function clAdd(el){
+  el = el || $('[data-key="cl-add"]'); const v = (el?.value || '').trim(); const t = S.db.tasks[S.ui.openTaskId];
+  if (!v || !t) return;
+  el.value = ''; el.blur();
+  updateTask(t.id, 'checklist', [...(t.checklist||[]), {id:uid(), text:v, done:false}], {noLog:true, noRender:true}); logH(t.id, '수정', '체크리스트', '', `항목 추가: ${v}`); render();
+  $('[data-key="cl-add"]')?.focus();
+}
+/* 휴대폰 키보드의 Enter 키가 '다음'(다음 칸으로 이동)으로 나오지 않고 '완료'(입력)로 나오게 */
+new MutationObserver(() => { document.querySelectorAll('input[data-key]:not([enterkeyhint])').forEach(i => i.setAttribute('enterkeyhint', 'done')); })
+  .observe(document.body, {childList: true, subtree: true});
 document.addEventListener('keydown', e => {
   const k = e.target.dataset?.key;
   if (k && e.key === 'Enter' && !e.isComposing){
     e.preventDefault();
-    if (k === 'newtask'){ newTask(e.target.dataset.g, e.target.value); render(); }
-    else if (k === 'newbucket') addBucket(e.target.value);
-    else if (k === 'cl-add'){ const v = e.target.value.trim(); if (!v) return; const t = S.db.tasks[S.ui.openTaskId]; e.target.value = ''; e.target.blur();
-      updateTask(t.id, 'checklist', [...(t.checklist||[]), {id:uid(), text:v, done:false}], {noLog:true, noRender:true}); logH(t.id, '수정', '체크리스트', '', `항목 추가: ${v}`); render(); $('[data-key="cl-add"]')?.focus(); }
-    else if (k === 'lbl-new') ACT['lbl-new'](e.target);
-    else if (k === 'mem-add') ACT['mem-add']();
-    else if (k === 'lm-add') ACT['lm-add']();
-    else if (k === 'user-new') ACT['user-new']();
-    else if (k === 'gf-in') ACT['gf-connect']();
-    else if (k === 'acct-new') ACT['acct-new']();
-    else if (k === 'pw-unlock' || k === 'pw-create' || k === 'pw-change') ACT[k]();
+    keyEnter(e.target);
     return;
   }
+  /* 한글 입력 중(조합 중) Enter: 조합이 끝난 뒤 처리. 휴대폰 키보드에서 Enter가 조합 중으로 오는 경우 포함 */
+  if (k && e.isComposing && (e.key === 'Enter' || e.keyCode === 13)){ const el = e.target; setTimeout(() => keyEnter(el), 0); return; }
   if (k && e.key === 'Escape'){ if (k === 'newtask'){ S.ui.addingIn = null; render(); } if (k === 'newbucket'){ S.ui.addingBucket = false; render(); } return; }
   if (e.target.id === 'cmt-in' && e.key === 'Enter' && e.ctrlKey){ ACT['cmt-add'](); return; }
   if (e.key === 'Escape'){
