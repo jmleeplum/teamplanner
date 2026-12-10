@@ -687,7 +687,7 @@ async function gStart(input){
    ========================================================= */
 const P_FILE = 'private_cards.json', LS_PCACHE = 'teamPlanner.pcCache';
 const P_PATH = `/me/drive/special/approot:/${P_FILE}`;
-const APP_VER = '2026-12-05b';                                   // 화면 왼쪽 아래에 표시(어느 버전이 열렸는지 확인용)
+const APP_VER = '2026-12-10';                                   // 화면 왼쪽 아래에 표시(어느 버전이 열렸는지 확인용)
 try { localStorage.removeItem('teamPlanner.pCache'); sessionStorage.removeItem('teamPlanner.diag'); } catch(e){}   // 없앤 비공개 플랜 기능의 흔적
 S.p = {};
 const pOn = () => S.mode === 'graph' && !!S.p.on;      // 내 비공개 카드 파일을 읽은 뒤에만 비공개 기능 사용(읽기 전 저장으로 덮어쓰지 않도록)
@@ -1810,7 +1810,38 @@ window.addEventListener('focus', () => poll(true));
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') poll(true); else gCacheSave(); });
 setInterval(poll, 4000);
 setInterval(() => { if (S.mode && S.ui.view !== 'grid' && !S.drag && document.visibilityState === 'visible'){ const td = today(); if (S._td && S._td !== td){ purgeOld(); render(); } S._td = td; } }, 60000);
+/* ---------- 첫 화면 비밀번호 (화면 가림용. 실제 데이터 보호는 Microsoft 로그인·OneDrive 공유가 맡음) ----------
+   비밀번호를 바꾸려면 'teamplanner:새비밀번호'의 SHA-256 값을 GATE_HASH에 넣음. 값이 바뀌면 모든 기기에서 다시 물어봄 */
+const GATE_HASH = '2e20897fe85d2f5c9213169fa73bf2ead732635b58aa43d78a59590bae22d86e';
+const LS_GATE = 'teamPlanner_gate';
+async function gateHash(pw){
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('teamplanner:' + pw));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+function gate(){
+  return new Promise(resolve => {
+    if (localStorage.getItem(LS_GATE) === GATE_HASH) return resolve();
+    const app = document.getElementById('app');
+    app.innerHTML = `<div style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:20px;background:#f3f2f1;z-index:1000">
+      <form id="gateForm" style="width:100%;max-width:320px;background:#fff;border:1px solid #e1dfdd;border-radius:8px;padding:24px;box-shadow:0 2px 8px rgba(0,0,0,.08)">
+        <div style="font-size:18px;font-weight:600;margin-bottom:6px">팀 플래너</div>
+        <div class="muted" style="font-size:13px;margin-bottom:14px">비밀번호를 입력하세요.</div>
+        <input id="gatePw" type="password" autocomplete="current-password" enterkeyhint="go" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #d1d1d1;border-radius:4px;font-size:16px">
+        <div id="gateMsg" style="color:#a4262c;font-size:12px;min-height:18px;margin:6px 0"></div>
+        <button class="btn primary" type="submit" style="width:100%;padding:8px">들어가기</button>
+      </form></div>`;
+    const pw = document.getElementById('gatePw'); pw.focus();
+    document.getElementById('gateForm').onsubmit = async e => {
+      e.preventDefault();
+      let h = '';
+      try { h = await gateHash(pw.value); } catch(err){ document.getElementById('gateMsg').textContent = '이 브라우저에서는 확인할 수 없습니다(https 주소로 여세요).'; return; }
+      if (h !== GATE_HASH){ document.getElementById('gateMsg').textContent = '비밀번호가 맞지 않습니다.'; pw.select(); return; }
+      localStorage.setItem(LS_GATE, GATE_HASH); app.innerHTML = ''; resolve();
+    };
+  });
+}
 (async function boot(){
+  await gate();
   if (msReady()){
     try { const r = await msHandleRedirect(); if (r?.err){ S.gErr = r.silent ? '로그인이 만료되었습니다. 다시 로그인해 주세요.' : '로그인하지 못했습니다: ' + r.err; localStorage.removeItem(LS_TOK); } }
     catch(e){ S.gErr = '로그인하지 못했습니다: ' + (e.message || e); }
