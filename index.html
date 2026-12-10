@@ -687,7 +687,7 @@ async function gStart(input){
    ========================================================= */
 const P_FILE = 'private_cards.json', LS_PCACHE = 'teamPlanner.pcCache';
 const P_PATH = `/me/drive/special/approot:/${P_FILE}`;
-const APP_VER = '2026-12-10';                                   // 화면 왼쪽 아래에 표시(어느 버전이 열렸는지 확인용)
+const APP_VER = '2026-12-10b';                                   // 화면 왼쪽 아래에 표시(어느 버전이 열렸는지 확인용)
 try { localStorage.removeItem('teamPlanner.pCache'); sessionStorage.removeItem('teamPlanner.diag'); } catch(e){}   // 없앤 비공개 플랜 기능의 흔적
 S.p = {};
 const pOn = () => S.mode === 'graph' && !!S.p.on;      // 내 비공개 카드 파일을 읽은 뒤에만 비공개 기능 사용(읽기 전 저장으로 덮어쓰지 않도록)
@@ -1811,7 +1811,8 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 setInterval(poll, 4000);
 setInterval(() => { if (S.mode && S.ui.view !== 'grid' && !S.drag && document.visibilityState === 'visible'){ const td = today(); if (S._td && S._td !== td){ purgeOld(); render(); } S._td = td; } }, 60000);
 /* ---------- 첫 화면 비밀번호 (화면 가림용. 실제 데이터 보호는 Microsoft 로그인·OneDrive 공유가 맡음) ----------
-   비밀번호를 바꾸려면 'teamplanner:새비밀번호'의 SHA-256 값을 GATE_HASH에 넣음. 값이 바뀌면 모든 기기에서 다시 물어봄 */
+   비밀번호를 바꾸려면 'teamplanner:새비밀번호'의 SHA-256 값을 GATE_HASH에 넣음.
+   통과 표시는 sessionStorage(창·탭 단위): 새로고침·Microsoft 로그인 후 돌아올 때는 다시 묻지 않고, 창을 닫았다 열면 다시 물음 */
 const GATE_HASH = '2e20897fe85d2f5c9213169fa73bf2ead732635b58aa43d78a59590bae22d86e';
 const LS_GATE = 'teamPlanner_gate';
 async function gateHash(pw){
@@ -1820,7 +1821,8 @@ async function gateHash(pw){
 }
 function gate(){
   return new Promise(resolve => {
-    if (localStorage.getItem(LS_GATE) === GATE_HASH) return resolve();
+    localStorage.removeItem(LS_GATE);                                   // 예전(12-10 첫판) 기기 저장값 정리
+    if (sessionStorage.getItem(LS_GATE) === GATE_HASH) return resolve(); // 창(탭)을 닫으면 지워짐 → 다시 열 때마다 물음
     const app = document.getElementById('app');
     app.innerHTML = `<div style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:20px;background:#f3f2f1;z-index:1000">
       <form id="gateForm" style="width:100%;max-width:320px;background:#fff;border:1px solid #e1dfdd;border-radius:8px;padding:24px;box-shadow:0 2px 8px rgba(0,0,0,.08)">
@@ -1836,7 +1838,7 @@ function gate(){
       let h = '';
       try { h = await gateHash(pw.value); } catch(err){ document.getElementById('gateMsg').textContent = '이 브라우저에서는 확인할 수 없습니다(https 주소로 여세요).'; return; }
       if (h !== GATE_HASH){ document.getElementById('gateMsg').textContent = '비밀번호가 맞지 않습니다.'; pw.select(); return; }
-      localStorage.setItem(LS_GATE, GATE_HASH); app.innerHTML = ''; resolve();
+      sessionStorage.setItem(LS_GATE, GATE_HASH); app.innerHTML = ''; resolve();
     };
   });
 }
